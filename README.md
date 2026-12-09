@@ -32,13 +32,15 @@ cd /opt/server-init && git pull --ff-only && bash install.sh
 
 ### Debian 云镜像上的软件包冲突
 
-部分 Debian 云镜像预装的 `cloud-init` 与 Firewalld 存在 [Debian 软件包冲突](https://bugs.debian.org/1025618)。脚本会在更新软件包前检查这项冲突，并保留 `cloud-init`。可用下面的模拟命令查看 APT 的安装和卸载计划。
+部分 Debian 云镜像预装的 `cloud-init` 与 Firewalld 存在软件包冲突。系统更新后，脚本会模拟安装并展示 APT 计划。只有计划显示安装 Firewalld 且仅移除 `cloud-init` 时，才可以输入 `REMOVE-CLOUD-INIT` 确认执行。直接回车会保留 `cloud-init` 并结束初始化。 [Debian 缺陷记录](https://bugs.debian.org/1025618)
 
 ```bash
 apt-get -s install firewalld
 ```
 
-如果模拟显示需要移除 `cloud-init`，请通过云控制台核实实例的网络、SSH 密钥和云平台初始化依赖，处理冲突后再重跑。此前安装中断并留下的 Firewalld 启动保护会在放行并校验 SSH 永久规则后清理。若实例已启用另一套防火墙，脚本会在启用 Firewalld 前提示先处理现有防火墙。
+移除 `cloud-init` 会停用它负责执行的后续云平台初始化，包括通过它应用的网络和 SSH 密钥变更。确认前请检查云控制台的访问方式。确认后 APT 在同一次操作中移除 `cloud-init` 并安装所需软件包，保留 dpkg 标记的配置文件。
+
+重跑时，已移除 `cloud-init` 的机器会跳过该提示。安装中断留下的 Firewalld 启动保护会在放行并校验 SSH 永久规则后清理。若实例已启用另一套防火墙，脚本会在启用 Firewalld 前提示先处理现有防火墙。
 
 ## 运行时的输入
 

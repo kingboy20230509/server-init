@@ -120,14 +120,40 @@ start_guarded_service() {
     systemctl is-active --quiet "$unit"
 }
 
-check_cloud_init_conflict() {
+cloud_init_conflicts_with_firewalld() {
     local metadata status conflicts
-    if metadata=$(dpkg-query -W -f='${db:Status-Status}\t${Conflicts}' cloud-init 2>/dev/null); then
-        IFS=$'\t' read -r status conflicts <<< "$metadata"
-        if [[ "$status" == installed && "$conflicts" =~ (^|,[[:space:]]*)firewalld([[:space:]]*,|$) ]]; then
-            die '已安装的 cloud-init 与 Firewalld 存在软件包冲突。请先从云控制台评估 cloud-init 依赖并解决冲突，再重跑脚本。'
-        fi
+    metadata=$(dpkg-query -W -f='${db:Status-Status}\t${Conflicts}' cloud-init 2>/dev/null) || return 1
+    IFS=$'\t' read -r status conflicts <<< "$metadata"
+    [[ "$status" == installed && "$conflicts" =~ (^|,[[:space:]]*)firewalld([[:space:]]*,|$) ]]
+}
+
+check_cloud_init_replacement_plan() {
+    local plan=$1
+    if ! awk '
+        $1 == "Remv" && $2 ~ /^cloud-init(:[[:alnum:]_-]+)?$/ { removals++; next }
+        $1 == "Remv" || $1 == "Purg" { unsafe = 1 }
+        $1 == "Inst" && $2 ~ /^firewalld(:[[:alnum:]_-]+)?$/ { installs++ }
+        END { exit !(removals == 1 && installs == 1 && !unsafe) }
+    ' <<< "$plan"; then
+        die 'APT 计划与预期不符。只允许移除 cloud-init，并且必须安装 Firewalld。'
     fi
+}
+
+install_replacing_cloud_init() {
+    begin_step '处理 cloud-init 与 Firewalld 的软件包冲突'
+    local plan answer
+    local -a replacement=(apt-get -o Dpkg::Options::=--force-confold --no-purge --no-auto-remove install "$@" cloud-init-)
+    plan=$("${replacement[@]}" -s)
+    printf '%s\n' "$plan"
+    check_cloud_init_replacement_plan "$plan"
+    printf '移除 cloud-init 后，云平台通过它应用的网络和 SSH 密钥变更将停止生效。请先确认可通过云控制台恢复访问。\n'
+    read -r -p '确认移除 cloud-init 并安装 Firewalld，请输入 REMOVE-CLOUD-INIT。直接回车保留 cloud-init 并退出。' answer
+    [[ "$answer" == REMOVE-CLOUD-INIT ]] || die '已保留 cloud-init，初始化结束。'
+
+    # Check again after the prompt in case another process changed the APT plan.
+    plan=$("${replacement[@]}" -s)
+    check_cloud_init_replacement_plan "$plan"
+    DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 "${replacement[@]}" -y
 }
 
 check_firewall_conflicts() {
@@ -164,15 +190,17 @@ install_packages() {
         fi
     done
 
+    apt-get update
+    # Ubuntu's needrestart can otherwise restart an active firewall during upgrades.
+    DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 "${apt_install[@]}" upgrade
     for package in "${packages[@]}"; do
         if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" != installed ]]; then
             missing+=("$package")
         fi
     done
-    apt-get update
-    # Ubuntu's needrestart can otherwise restart an active firewall during upgrades.
-    DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 "${apt_install[@]}" upgrade
-    if (( ${#missing[@]} > 0 )); then
+    if cloud_init_conflicts_with_firewalld; then
+        install_replacing_cloud_init "${missing[@]}"
+    elif (( ${#missing[@]} > 0 )); then
         DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 "${apt_install[@]}" --no-remove install "${missing[@]}"
     fi
     if (( ${#held_packages[@]} > 0 )); then
@@ -528,7 +556,6 @@ show_results() {
 main() {
     local reboot_answer
     preflight "$@"
-    check_cloud_init_conflict
     if ! systemctl is-active --quiet firewalld.service; then
         check_firewall_conflicts
     fi
