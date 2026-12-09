@@ -4,7 +4,17 @@
 
 ## 一键安装
 
-重装后登录新系统，通过终端执行与你的权限相符的命令。Git 先获取完整的项目文件，随后本机的 Bash 运行安装入口。首次使用前可先在 GitHub 查看这两个脚本。
+首次安装和后续重跑可以使用同一条命令。下载的 `bootstrap.sh` 会在 `/opt/server-init` 克隆项目，或将已有的 `main` 分支快进到 GitHub 的版本，再执行初始化。
+
+以 root 身份执行，下载命令需要 `curl`。
+
+```bash
+curl -fsSLo server-init-bootstrap.sh https://raw.githubusercontent.com/kingboy20230509/server-init/main/bootstrap.sh && bash server-init-bootstrap.sh
+```
+
+普通用户可将下载命令后的 `bash server-init-bootstrap.sh` 改为 `sudo bash server-init-bootstrap.sh`。若准备先检查脚本，可以分开执行下载和 Bash 命令。
+
+也可以手动克隆。重装后登录新系统，通过终端执行与你的权限相符的命令。
 
 ### root 用户
 
@@ -76,6 +86,7 @@ sudo fail2ban-client status sshd
 
 | 文件 | 用途 |
 | --- | --- |
+| `bootstrap.sh` | 下载后直接执行，负责克隆或更新仓库并启动初始化 |
 | `server-init.sh` | 环境检查、软件包安装、SSH 探测、防火墙和 Fail2ban 配置、结果与重启确认 |
 | `install.sh` | 从克隆目录进入主脚本 |
 | `README.md` | 中文安装、使用和排查说明 |
@@ -87,6 +98,6 @@ sudo fail2ban-client status sshd
 以下命令仅检查脚本，可在开发机器执行。
 
 ```bash
-bash -n install.sh && bash -n server-init.sh
-shellcheck install.sh server-init.sh
+bash -n bootstrap.sh && bash -n install.sh && bash -n server-init.sh
+shellcheck bootstrap.sh install.sh server-init.sh
 ```
