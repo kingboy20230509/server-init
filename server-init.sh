@@ -106,39 +106,75 @@ EOF
     systemctl daemon-reload
 }
 
-start_guarded_service() {
-    local unit=$1 target
+remove_service_guard() {
+    local unit=$1 target first_line
     target="/etc/systemd/system/$unit.d/$guard_name"
-    if [[ -f "$target" ]]; then
-        rm -- "$target"
-        systemctl daemon-reload
-    fi
+    [[ -f "$target" && ! -L "$target" ]] || return 0
+    IFS= read -r first_line < "$target"
+    [[ "$first_line" == "$managed_marker" ]] || return 0
+    rm -- "$target"
+    systemctl daemon-reload
+}
+
+start_guarded_service() {
+    local unit=$1
+    remove_service_guard "$unit"
     systemctl enable --now "$unit"
     systemctl is-active --quiet "$unit"
 }
 
+package_installed() {
+    [[ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null)" == installed ]]
+}
+
+ufw_is_active() {
+    local status
+    command -v ufw >/dev/null || return 1
+    status=$(ufw status) || die '无法读取 UFW 状态。'
+    [[ "$status" == 'Status: active'* ]]
+}
+
+select_firewall() {
+    local conflicts=""
+    firewall_package=firewalld
+    if package_installed cloud-init; then
+        conflicts=$(dpkg-query -W -f='${Conflicts}' cloud-init)
+    fi
+    if [[ "$conflicts" =~ (^|[[:space:],])firewalld([[:space:],]|$) ]]; then
+        firewall_package=ufw
+        printf '检测到已安装的 cloud-init 声明与 Firewalld 冲突。保留 cloud-init，使用 UFW。\n'
+    elif ! systemctl is-active --quiet firewalld.service && ufw_is_active; then
+        firewall_package=ufw
+        printf '检测到 UFW 已启用，继续使用现有防火墙。\n'
+    fi
+}
+
 check_firewall_conflicts() {
-    local unit ufw_status
+    local unit
     for unit in nftables.service netfilter-persistent.service iptables.service ip6tables.service ebtables.service ipset.service; do
         if systemctl is-active --quiet "$unit"; then
-            die "检测到 $unit 正在管理防火墙。请从控制台确认迁移方案后再启用 Firewalld。"
+            die "检测到 $unit 正在管理防火墙。请从控制台确认迁移方案后再启用 $firewall_package。"
         fi
     done
-    if command -v ufw >/dev/null; then
-        ufw_status=$(ufw status)
-        [[ "$ufw_status" != "Status: active"* ]] || die 'UFW 正在运行。请从控制台确认迁移方案后再启用 Firewalld。'
+    if [[ "$firewall_package" == ufw ]] && systemctl is-active --quiet firewalld.service; then
+        die 'Firewalld 正在运行，请从控制台检查现有防火墙。'
+    elif [[ "$firewall_package" == firewalld ]] && ufw_is_active; then
+        die 'UFW 正在运行，请从控制台检查现有防火墙。'
     fi
 }
 
 install_packages() {
     begin_step '更新和安装系统软件包'
     local package unit existing_holds
-    local -a packages=(cron sudo firewalld fail2ban tzdata iproute2 python3-systemd)
+    local -a packages=(cron sudo "$firewall_package" fail2ban tzdata iproute2 python3-systemd)
     local -a missing=()
     local -a apt_install=(apt-get -y -o Dpkg::Options::=--force-confold)
+    if [[ "$firewall_package" == ufw ]]; then
+        packages+=(nftables)
+    fi
     existing_holds=$(apt-mark showhold)
-    for unit in firewalld fail2ban; do
-        if systemctl is-active --quiet "$unit.service"; then
+    for unit in "$firewall_package" fail2ban; do
+        if systemctl is-active --quiet "$unit.service" || { [[ "$unit" == ufw ]] && ufw_is_active; }; then
             if ! grep -Fxq -- "$unit" <<< "$existing_holds"; then
                 held_packages+=("$unit")
                 apt-mark hold "$unit"
@@ -152,7 +188,7 @@ install_packages() {
     done
 
     for package in "${packages[@]}"; do
-        if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" != installed ]]; then
+        if ! package_installed "$package"; then
             missing+=("$package")
         fi
     done
@@ -165,6 +201,9 @@ install_packages() {
     if (( ${#held_packages[@]} > 0 )); then
         apt-mark unhold "${held_packages[@]}"
         held_packages=()
+    fi
+    if [[ "$firewall_package" == ufw ]] && ! package_installed firewalld; then
+        remove_service_guard firewalld.service
     fi
 
     begin_step '设置时区并启动 Cron'
@@ -257,7 +296,9 @@ choose_ssh_ports() {
 
 record_ssh_ports() {
     detect_ssh_ports
-    (( ${#ssh_ports[@]} <= 15 )) || die 'Fail2ban 的 Firewalld 多端口动作最多支持 15 个 SSH 端口。'
+    if [[ "$firewall_package" == firewalld ]] && (( ${#ssh_ports[@]} > 15 )); then
+        die 'Fail2ban 的 Firewalld 多端口动作最多支持 15 个 SSH 端口。'
+    fi
     ssh_port_csv=$(IFS=,; printf '%s' "${ssh_ports[*]}")
 }
 
@@ -367,11 +408,55 @@ prepare_firewall() {
     done
 }
 
+prepare_ufw() {
+    begin_step '在 UFW 中放行 SSH 端口'
+    local port added running=no ipv6=no
+    if ufw_is_active; then
+        running=yes
+    else
+        check_firewall_conflicts
+        grep -Fxq MANAGE_BUILTINS=no /etc/default/ufw ||
+            die 'UFW 配置可能会替换系统规则，请先从控制台检查 MANAGE_BUILTINS。'
+    fi
+    if [[ -s /proc/net/if_inet6 ]]; then
+        if grep -Fxq IPV6=yes /etc/default/ufw; then
+            ipv6=yes
+        elif [[ "$running" == no ]]; then
+            die '系统已启用 IPv6，先确认 UFW 的 IPv6 配置以避免阻断 SSH。'
+        fi
+    fi
+
+    for port in "${ssh_ports[@]}"; do
+        if [[ "$running" == yes ]]; then
+            ufw allow "$port/tcp"
+        else
+            ufw prepend allow "$port/tcp"
+        fi
+    done
+    added=$(ufw show added)
+    for port in "${ssh_ports[@]}"; do
+        grep -Fxq "ufw allow $port/tcp" <<< "$added" ||
+            die "UFW 的永久端口 $port/tcp 未通过校验。"
+    done
+
+    if [[ "$running" == no ]]; then
+        ufw --force enable
+    fi
+    start_guarded_service ufw.service
+    ufw_is_active || die 'UFW 未启用。'
+    for port in "${ssh_ports[@]}"; do
+        iptables -C ufw-user-input -p tcp --dport "$port" -j ACCEPT
+        if [[ "$ipv6" == yes ]]; then
+            ip6tables -C ufw6-user-input -p tcp --dport "$port" -j ACCEPT
+        fi
+    done
+}
+
 verify_fail2ban_config() {
-    local config_dir=$1 dump
+    local config_dir=$1 ban_action=$2 expected_ban=$3 dump
     fail2ban-client -c "$config_dir" -t
     dump=$(fail2ban-client -c "$config_dir" -d)
-    python3 - "$ssh_port_csv" 3<<< "$dump" <<'PY'
+    python3 - "$ssh_port_csv" "$ban_action" "$expected_ban" 3<<< "$dump" <<'PY'
 import ast
 import os
 import sys
@@ -379,15 +464,25 @@ import sys
 with os.fdopen(3, encoding="utf-8") as stream:
     commands = [ast.literal_eval(line) for line in stream if line.startswith("[")]
 
-action = "firewallcmd-multiport"
+ports, action, ban = sys.argv[1:]
 prefix = ["multi-set", "sshd", "action", action]
 settings = {}
 for command in commands:
     if command[:4] == prefix:
         settings.update(command[4])
 
-ports = sys.argv[1]
-ban_rule = "<family> filter f2b-sshd 0 -s <ip> -j DROP"
+start = settings.get("actionstart", "")
+if action == "firewallcmd-multiport":
+    expected_start = "firewall-cmd --direct --add-rule <family> filter INPUT_direct"
+    unban = ban.replace("--add-rule", "--remove-rule", 1)
+    expected_block = "DROP"
+else:
+    expected_start = "nft add rule inet f2b-table f2b-chain $proto dport"
+    unban = ban.replace("add element", "delete element", 1)
+    expected_block = "drop"
+    if settings.get("type") != "multiport" or "hook input" not in start or "saddr @<addr_set> drop" not in start:
+        sys.exit("nftables 封禁动作必须只过滤 SSH TCP 端口。")
+
 if (
     ["add", "sshd", "systemd"] not in commands
     or ["set", "sshd", "addaction", action] not in commands
@@ -395,11 +490,11 @@ if (
     or settings.get("port") != ports
     or settings.get("protocol") != "tcp"
     or settings.get("name") != "sshd"
-    or settings.get("blocktype") != "DROP"
-    or "firewall-cmd --direct --add-rule <family> filter INPUT_direct" not in settings.get("actionstart", "")
-    or ports not in settings.get("actionstart", "")
-    or settings.get("actionban") != f"firewall-cmd --direct --add-rule {ban_rule}"
-    or settings.get("actionunban") != f"firewall-cmd --direct --remove-rule {ban_rule}"
+    or settings.get("blocktype") != expected_block
+    or expected_start not in start
+    or ports not in start
+    or settings.get("actionban") != ban
+    or settings.get("actionunban") != unban
 ):
     sys.exit("sshd jail 的实际后端、端口或封禁动作与预期不符，请检查已有覆盖配置。")
 PY
@@ -408,10 +503,23 @@ PY
 configure_fail2ban() {
     begin_step '配置 Fail2ban SSH 防护'
     local jail_file=jail.d/99-server-init-sshd.local
+    local ban_action action_options block_type expected_ban
     local live_ports live_ban live_block attempt
-    [[ -r /etc/fail2ban/action.d/firewallcmd-multiport.conf ]] ||
-        die '当前 Fail2ban 软件包缺少 firewallcmd-multiport 动作。'
-    firewall-cmd --direct --get-all-rules >/dev/null
+    if [[ "$firewall_package" == ufw ]]; then
+        ban_action=nftables
+        action_options='type=multiport, '
+        block_type=drop
+        expected_ban='nft add element inet f2b-table <addr_set> \{ <ip> \}'
+        nft list tables >/dev/null
+    else
+        ban_action=firewallcmd-multiport
+        action_options=''
+        block_type=DROP
+        expected_ban='firewall-cmd --direct --add-rule <family> filter f2b-sshd 0 -s <ip> -j DROP'
+        firewall-cmd --direct --get-all-rules >/dev/null
+    fi
+    [[ -r "/etc/fail2ban/action.d/$ban_action.conf" ]] ||
+        die "当前 Fail2ban 软件包缺少 $ban_action 动作。"
     python3 -c 'from systemd import journal'
 
     staging_dir=$(mktemp -d)
@@ -423,23 +531,22 @@ enabled = true
 backend = systemd
 filter = sshd[journalmatch="_SYSTEMD_UNIT=ssh.service + _SYSTEMD_UNIT=sshd.service + _COMM=sshd + _COMM=sshd-session"]
 port = $ssh_port_csv
-action = firewallcmd-multiport[name=sshd, port="$ssh_port_csv", protocol=tcp, blocktype=DROP]
+action = ${ban_action}[${action_options}name=sshd, port="$ssh_port_csv", protocol=tcp, blocktype=$block_type]
 EOF
-    verify_fail2ban_config "$staging_dir"
+    verify_fail2ban_config "$staging_dir" "$ban_action" "$expected_ban"
     tail -n +2 -- "$staging_dir/$jail_file" > "$staging_dir/jail-body"
     write_managed_file "/etc/fail2ban/$jail_file" < "$staging_dir/jail-body"
     rm -rf -- "$staging_dir"
     staging_dir=
 
-    local -a action_query=(fail2ban-client get sshd action firewallcmd-multiport)
+    local -a action_query=(fail2ban-client get sshd action "$ban_action")
     if systemctl is-active --quiet fail2ban.service; then
         systemctl enable fail2ban.service
         if live_ports=$("${action_query[@]}" port 2>/dev/null) &&
             live_ban=$("${action_query[@]}" actionban 2>/dev/null) &&
             live_block=$("${action_query[@]}" blocktype 2>/dev/null) &&
             [[ "$live_ports" == "$ssh_port_csv" &&
-                "$live_ban" == 'firewall-cmd --direct --add-rule <family> filter f2b-sshd 0 -s <ip> -j DROP' &&
-                "$live_block" == DROP ]]; then
+                "$live_ban" == "$expected_ban" && "$live_block" == "$block_type" ]]; then
             fail2ban-client reload sshd
         else
             fail2ban-client reload --restart sshd
@@ -455,8 +562,8 @@ EOF
         sleep 1
     done
     [[ "$("${action_query[@]}" port)" == "$ssh_port_csv" &&
-        "$("${action_query[@]}" actionban)" == 'firewall-cmd --direct --add-rule <family> filter f2b-sshd 0 -s <ip> -j DROP' &&
-        "$("${action_query[@]}" blocktype)" == DROP ]] ||
+        "$("${action_query[@]}" actionban)" == "$expected_ban" &&
+        "$("${action_query[@]}" blocktype)" == "$block_type" ]] ||
         die 'Fail2ban 运行中的 SSH jail 未加载预期的防火墙动作。'
 }
 
@@ -497,16 +604,20 @@ offer_remove_ssh_service() {
 show_results() {
     begin_step '检查安装结果'
     local unit
-    dpkg-query -W cron sudo firewalld fail2ban
+    dpkg-query -W cron sudo "$firewall_package" fail2ban
     printf '时区 %s\n' "$(timedatectl show --property=Timezone --value)"
     printf '已放行的 SSH 端口 %s\n' "${ssh_ports[*]}"
-    for unit in cron.service firewalld.service fail2ban.service; do
+    for unit in cron.service "$firewall_package.service" fail2ban.service; do
         printf '\n%s\n' "$unit"
         systemctl is-enabled "$unit"
         systemctl is-active "$unit"
     done
-    printf '\n当前防火墙区域与规则\n'
-    firewall-cmd --list-all-zones
+    printf '\n当前防火墙规则\n'
+    if [[ "$firewall_package" == ufw ]]; then
+        ufw status verbose
+    else
+        firewall-cmd --list-all-zones
+    fi
     printf '\nFail2ban 服务及 SSH 防护状态\n'
     fail2ban-client status
     fail2ban-client status sshd
@@ -515,15 +626,21 @@ show_results() {
 main() {
     local reboot_answer
     preflight "$@"
-    if ! systemctl is-active --quiet firewalld.service; then
+    select_firewall
+    if [[ "$firewall_package" == ufw ]] || ! systemctl is-active --quiet firewalld.service; then
         check_firewall_conflicts
     fi
     choose_ssh_ports
     install_packages
     record_ssh_ports
-    prepare_firewall
-    configure_fail2ban
-    offer_remove_ssh_service
+    if [[ "$firewall_package" == ufw ]]; then
+        prepare_ufw
+        configure_fail2ban
+    else
+        prepare_firewall
+        configure_fail2ban
+        offer_remove_ssh_service
+    fi
     show_results
     printf '\n初始化完成。\n'
     read -r -p '现在重启服务器？输入 YES 确认，默认不重启。' reboot_answer
