@@ -1,0 +1,15 @@
+*.log
+*.tmp
+*.swp
+*~
+.DS_Store
+tmp/
+.env
+.env.*
+*.local
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*
+secrets/
