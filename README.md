@@ -1,6 +1,6 @@
 # Debian / Ubuntu 服务器初始化
 
-重装 Debian 或 Ubuntu 后，用一条命令更新软件包，安装 Cron、sudo、系统防火墙和 Fail2ban，设置 `Asia/Shanghai` 时区，并为 SSH 配置防火墙和登录失败封禁。脚本需要运行中的 systemd 和可交互的终端。
+重装 Debian 或 Ubuntu 后，用一条命令更新软件包，安装 Cron、sudo、Firewalld 和 Fail2ban，设置 `Asia/Shanghai` 时区，并为 SSH 配置防火墙和登录失败封禁。脚本需要运行中的 systemd 和可交互的终端。
 
 ## 一键安装
 
@@ -26,11 +26,19 @@ sudo apt-get update && sudo apt-get install -y git ca-certificates && git clone 
 
 进入已有项目目录，按所需权限执行 `bash install.sh` 或 `sudo bash install.sh`。如需更新脚本，先在该目录执行 `git pull --ff-only`，再运行安装入口。
 
-如果旧版脚本因为 APT 要卸载 `cloud-init` 而中断，在原目录拉取更新再重跑即可。脚本会保留 `cloud-init`，在选用 UFW 后清理旧版为尚未安装的 Firewalld 留下的启动保护。软件包安装继续使用 APT 的 `--no-remove`。
-
 ```bash
 cd /opt/server-init && git pull --ff-only && bash install.sh
 ```
+
+### Debian 云镜像上的软件包冲突
+
+部分 Debian 云镜像预装的 `cloud-init` 与 Firewalld 存在 [Debian 软件包冲突](https://bugs.debian.org/1025618)。脚本会在更新软件包前检查这项冲突，并保留 `cloud-init`。可用下面的模拟命令查看 APT 的安装和卸载计划。
+
+```bash
+apt-get -s install firewalld
+```
+
+如果模拟显示需要移除 `cloud-init`，请通过云控制台核实实例的网络、SSH 密钥和云平台初始化依赖，处理冲突后再重跑。此前安装中断并留下的 Firewalld 启动保护会在放行并校验 SSH 永久规则后清理。若实例已启用另一套防火墙，脚本会在启用 Firewalld 前提示先处理现有防火墙。
 
 ## 运行时的输入
 
@@ -43,10 +51,9 @@ cd /opt/server-init && git pull --ff-only && bash install.sh
 
 ## 防火墙和 Fail2ban
 
-- 默认选用 Firewalld。Debian 13 等系统的已安装 `cloud-init` 声明与 Firewalld 冲突时，选用 UFW 并为 Fail2ban 配置软件包自带的 nftables 多端口动作。已启用 UFW 的系统也会继续使用它。UFW 路径先写入并校验 SSH 放行规则，再启用防火墙。重新执行时 UFW 会跳过等价的现有放行规则。
 - 首次启动 Firewalld 前，脚本用 `firewall-offline-cmd` 写入并校验永久 TCP 端口规则。已运行的 Firewalld 使用逐条增量更新，同时维护永久与运行时配置。检测到有潜在冲突的独立防火墙服务、直接规则或拒绝策略时，先从服务器控制台检查现有规则及 SSH 访问路径。
-- APT 安装期间通过 systemd 临时启动条件阻止尚未配置的防火墙和 Fail2ban 自动启动。若安装中断，保护条件会保留，修复错误后可重跑脚本完成配置。已运行的防火墙和 Fail2ban 软件包暂缓升级，以保留运行中的规则，脚本安装软件包后恢复原 APT 锁定状态。
-- SSH jail 使用 systemd journal。Firewalld 路径使用安装包自带的 `firewallcmd-multiport` 动作，支持最多 15 个 SSH 端口。UFW 路径使用安装包自带的 `nftables[type=multiport]` 动作，仅对配置的 SSH TCP 端口封禁，覆盖 IPv4，并在系统支持时覆盖 IPv6。
+- APT 安装期间通过 systemd 临时启动条件阻止尚未配置的 Firewalld 和 Fail2ban 自动启动。若安装中断，保护条件会保留，修复错误后可重跑脚本完成配置。已经运行的 Firewalld 和 Fail2ban 软件包暂缓升级，以保留运行中的规则，脚本结束时恢复原 APT 锁定状态。
+- SSH jail 使用 systemd journal 和 Fail2ban 安装包自带的 `firewallcmd-multiport`。动作通过 Firewalld 的直接接口阻断配置中 SSH 端口的新连接，覆盖 IPv4，并在支持 IPv6 时覆盖 IPv6。程序使用包内动作所支持的最多 15 个端口。
 - Fail2ban 写入 `/etc/fail2ban/jail.d/99-server-init-sshd.local`。脚本先在临时目录验证合并后的配置，再加载 `sshd` jail。可通过发行版自带的配置机制维护封禁时长等现有策略。重复执行会复用已有端口规则，并在 SSH 动作或端口变化时重新加载对应 jail。
 - 云厂商安全组及网络设备上的访问控制仍需允许相同的 SSH 端口。启用防火墙后可另开 SSH 会话验证端到端连通性，再关闭原有会话。
 
@@ -60,8 +67,6 @@ sudo firewall-cmd --list-all-zones
 sudo firewall-cmd --permanent --list-all-zones
 sudo fail2ban-client status sshd
 ```
-
-选用 UFW 时，用 `sudo ufw status verbose` 查看防火墙规则。
 
 如果脚本报错，先按提示的步骤和行号检查，必要时通过控制台执行 `journalctl -u firewalld -u fail2ban -n 80` 查看日志，修正后重新运行。
 
